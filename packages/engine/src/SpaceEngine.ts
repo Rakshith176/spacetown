@@ -37,12 +37,19 @@ export interface PickedOrbitSpot {
   code: string;
 }
 
+export interface FlightNavState {
+  active: boolean;
+  label: string;
+  code?: string;
+}
+
 export interface SpaceEngineCallbacks {
   onSelectPlot?: (plot: PlotRecord) => void;
   onHoverPlot?: (plot: PlotRecord | null) => void;
   onBodyChange?: (bodyId: BodyId) => void;
   onOverviewChange?: (isOverview: boolean) => void;
   onPickEmptySpot?: (spot: PickedOrbitSpot | null) => void;
+  onFlightStateChange?: (state: FlightNavState | null) => void;
   onUnwrapComplete?: () => void;
 }
 
@@ -51,11 +58,15 @@ interface CameraFlight {
   elapsed: number;
   duration: number;
   fromPos: THREE.Vector3;
+  midPos?: THREE.Vector3;
   toPos: THREE.Vector3;
   fromTarget: THREE.Vector3;
   toTarget: THREE.Vector3;
   isUnwrap: boolean;
-  midPos?: THREE.Vector3;
+  fovBoost: number;
+  warpStrength: number;
+  arrivalAutoRotateSpeed?: number;
+  onArrive?: () => void;
 }
 
 interface FeaturedMarker {
@@ -133,8 +144,20 @@ export class SpaceEngine {
   private stageVerticalOffset = 0;
   private inStageMode = false;
 
-  // Celebratory spark bursts
+  // Celebratory spark bursts & arrival pulses
   private readonly sparkBursts: SparkBurst[] = [];
+  private readonly arrivalPulses: Array<{
+    mesh: THREE.Mesh<THREE.TorusGeometry, THREE.MeshBasicMaterial>;
+    age: number;
+    lifetime: number;
+  }> = [];
+
+  // Camera-attached warp streaks (1 draw call)
+  private readonly baseFov = 46;
+  private readonly warpStreaks: THREE.LineSegments;
+  private readonly warpStreaksMat: THREE.LineBasicMaterial;
+  private readonly warpStreakData: Float32Array;
+  private readonly warpStreakCount = 76;
 
   // Navigation & interaction state
   private currentBody: BodyId = 'earth';
@@ -175,9 +198,48 @@ export class SpaceEngine {
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color('#02040a');
 
-    this.camera = new THREE.PerspectiveCamera(46, width / height, 0.1, 900);
+    this.camera = new THREE.PerspectiveCamera(this.baseFov, width / height, 0.1, 900);
     const earthAnchor = BODY_ANCHORS.earth;
     this.camera.position.copy(earthAnchor.pos).add(earthAnchor.cameraOffset);
+    this.scene.add(this.camera);
+
+    // Lightweight 3D warp streak tunnel mounted on camera local space
+    this.warpStreakData = new Float32Array(this.warpStreakCount * 4);
+    const streakPositions = new Float32Array(this.warpStreakCount * 2 * 3);
+    for (let i = 0; i < this.warpStreakCount; i++) {
+      const i4 = i * 4;
+      const radius = 1.6 + Math.random() * 5.9;
+      const angle = Math.random() * Math.PI * 2;
+      const z = -2.0 - Math.random() * 36.0;
+      const speed = 0.7 + Math.random() * 0.9;
+      this.warpStreakData[i4] = radius;
+      this.warpStreakData[i4 + 1] = angle;
+      this.warpStreakData[i4 + 2] = z;
+      this.warpStreakData[i4 + 3] = speed;
+
+      const x = Math.cos(angle) * radius;
+      const y = Math.sin(angle) * radius;
+      const i6 = i * 6;
+      streakPositions[i6] = x;
+      streakPositions[i6 + 1] = y;
+      streakPositions[i6 + 2] = z;
+      streakPositions[i6 + 3] = x;
+      streakPositions[i6 + 4] = y;
+      streakPositions[i6 + 5] = z - 1.5;
+    }
+    const streakGeom = new THREE.BufferGeometry();
+    streakGeom.setAttribute('position', new THREE.BufferAttribute(streakPositions, 3));
+    this.warpStreaksMat = new THREE.LineBasicMaterial({
+      color: '#e6effc',
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.warpStreaks = new THREE.LineSegments(streakGeom, this.warpStreaksMat);
+    this.warpStreaks.frustumCulled = false;
+    this.warpStreaks.visible = false;
+    this.camera.add(this.warpStreaks);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
@@ -507,8 +569,26 @@ export class SpaceEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // Solar System Overview, Body Focus & Empty-Orbit Picking
+  // Solar System Overview, Body Focus & Curved Spot Navigation
   // ---------------------------------------------------------------------------
+  private computeSafeMidPos(
+    fromPos: THREE.Vector3,
+    toPos: THREE.Vector3,
+    center: THREE.Vector3,
+    minSafeR: number,
+    fallbackDir: THREE.Vector3
+  ): THREE.Vector3 {
+    const travelDist = fromPos.distanceTo(toPos);
+    const mid = fromPos.clone().add(toPos).multiplyScalar(0.5);
+    const midRel = mid.clone().sub(center);
+    if (midRel.lengthSq() < 0.0001) {
+      midRel.copy(fallbackDir);
+    }
+    const desiredR = Math.max(minSafeR, midRel.length() + Math.min(3.2, travelDist * 0.22));
+    midRel.normalize().multiplyScalar(desiredR);
+    return center.clone().add(midRel);
+  }
+
   public focusOverview(): void {
     if (this.disposed) return;
     if (this.inStageMode) {
@@ -521,18 +601,38 @@ export class SpaceEngine {
 
     this.controls.minDistance = 12;
     this.controls.maxDistance = 195;
-    this.controls.autoRotate = true;
-    this.controls.autoRotateSpeed = 0.14;
+    this.controls.autoRotate = false;
+
+    const fromPos = this.camera.position.clone();
+    const toPos = SOLAR_OVERVIEW_VIEW.pos.clone();
+    const travelDist = fromPos.distanceTo(toPos);
+    const midPos = this.computeSafeMidPos(
+      fromPos,
+      toPos,
+      SOLAR_OVERVIEW_VIEW.target,
+      24,
+      new THREE.Vector3(0, 1, 0)
+    );
+    midPos.y += Math.min(18, travelDist * 0.14);
+
+    this.callbacks.onFlightStateChange?.({ active: true, label: 'Solar System' });
 
     this.flight = {
       active: true,
       elapsed: 0,
-      duration: 1.6,
-      fromPos: this.camera.position.clone(),
-      toPos: SOLAR_OVERVIEW_VIEW.pos.clone(),
+      duration: Math.min(2.0, Math.max(1.25, 1.05 + travelDist * 0.008)),
+      fromPos,
+      midPos,
+      toPos,
       fromTarget: this.controls.target.clone(),
       toTarget: SOLAR_OVERVIEW_VIEW.target.clone(),
       isUnwrap: false,
+      fovBoost: Math.min(11, 4.0 + travelDist * 0.08),
+      warpStrength: Math.min(0.95, 0.3 + travelDist * 0.008),
+      arrivalAutoRotateSpeed: 0.14,
+      onArrive: () => {
+        this.callbacks.onFlightStateChange?.(null);
+      },
     };
   }
 
@@ -551,22 +651,163 @@ export class SpaceEngine {
 
     this.controls.minDistance = 1.8;
     this.controls.maxDistance = 120;
-    this.controls.autoRotate = true;
-    this.controls.autoRotateSpeed = 0.28;
+    this.controls.autoRotate = false;
 
     const anchor = BODY_ANCHORS[bodyId];
+    const fromPos = this.camera.position.clone();
     const toTarget = anchor.pos.clone();
     const toPos = anchor.pos.clone().add(anchor.cameraOffset);
+    const travelDist = fromPos.distanceTo(toPos);
+
+    const midPos = this.computeSafeMidPos(
+      fromPos,
+      toPos,
+      anchor.pos,
+      bodyId === 'frontier' ? 0 : anchor.radius * 1.9,
+      new THREE.Vector3(0, 1, 0.5).normalize()
+    );
+    if (travelDist > 12) {
+      midPos.y += Math.min(12, travelDist * 0.12);
+    }
+
+    const neighborhood = getNeighborhoodByBody(bodyId);
+    this.callbacks.onFlightStateChange?.({ active: true, label: neighborhood.name });
 
     this.flight = {
       active: true,
       elapsed: 0,
-      duration: 1.4,
-      fromPos: this.camera.position.clone(),
+      duration: Math.min(1.85, Math.max(1.0, 0.9 + travelDist * 0.012)),
+      fromPos,
+      midPos,
       toPos,
       fromTarget: this.controls.target.clone(),
       toTarget,
       isUnwrap: false,
+      fovBoost: Math.min(10.5, 3.8 + travelDist * 0.1),
+      warpStrength: Math.min(0.92, 0.25 + travelDist * 0.012),
+      arrivalAutoRotateSpeed: 0.28,
+      onArrive: () => {
+        this.callbacks.onFlightStateChange?.(null);
+      },
+    };
+  }
+
+  public flyToSpot(
+    bodyId: BodyId,
+    localPoint: THREE.Vector3,
+    options?: {
+      label?: string;
+      code?: string;
+      pulseColor?: string;
+      onArrive?: () => void;
+    }
+  ): void {
+    if (this.disposed) return;
+    if (this.inStageMode) {
+      this.teardownStageMode();
+    }
+
+    this.isOverview = false;
+    this.callbacks.onOverviewChange?.(false);
+    this.currentBody = bodyId;
+    this.callbacks.onBodyChange?.(bodyId);
+
+    const bodyGroup = this.solarSystem.bodyGroups[bodyId];
+    bodyGroup.updateWorldMatrix(true, false);
+
+    const anchor = BODY_ANCHORS[bodyId];
+    const spotWorld = bodyGroup.localToWorld(localPoint.clone());
+    const fromPos = this.camera.position.clone();
+    let toPos: THREE.Vector3;
+    let radialDir: THREE.Vector3;
+
+    if (bodyId === 'saturn') {
+      const localOut = new THREE.Vector3(localPoint.x, 0, localPoint.z);
+      if (localOut.lengthSq() < 0.0001) {
+        localOut.set(1, 0, 0);
+      } else {
+        localOut.normalize();
+      }
+      const localTan = new THREE.Vector3(-localOut.z, 0, localOut.x);
+      const localCam = localPoint
+        .clone()
+        .addScaledVector(localOut, 1.55)
+        .addScaledVector(localTan, 1.05)
+        .add(new THREE.Vector3(0, 0.92, 0));
+      toPos = bodyGroup.localToWorld(localCam);
+      radialDir = spotWorld.clone().sub(anchor.pos).normalize();
+    } else {
+      radialDir = spotWorld.clone().sub(anchor.pos);
+      if (radialDir.lengthSq() < 0.0001) {
+        radialDir.set(0, 0, 1);
+      } else {
+        radialDir.normalize();
+      }
+      const worldUp = new THREE.Vector3(0, 1, 0);
+      const tangent = new THREE.Vector3().crossVectors(worldUp, radialDir);
+      if (tangent.lengthSq() < 0.01) {
+        tangent.set(1, 0, 0);
+      } else {
+        tangent.normalize();
+      }
+      const upOrtho = new THREE.Vector3().crossVectors(radialDir, tangent).normalize();
+      const dist =
+        bodyId === 'moon'
+          ? 0.95
+          : bodyId === 'mars'
+            ? 1.25
+            : bodyId === 'frontier'
+              ? 1.75
+              : 1.55;
+
+      toPos = spotWorld
+        .clone()
+        .addScaledVector(radialDir, dist * 0.62)
+        .addScaledVector(tangent, dist * 0.88)
+        .addScaledVector(upOrtho, dist * 0.22);
+    }
+
+    const travelDist = fromPos.distanceTo(toPos);
+    const minSafeR =
+      bodyId === 'saturn'
+        ? anchor.radius * 1.55
+        : bodyId === 'frontier'
+          ? 0
+          : anchor.radius * 1.52;
+    const midPos = this.computeSafeMidPos(fromPos, toPos, anchor.pos, minSafeR, radialDir);
+
+    this.controls.minDistance = 0.55;
+    this.controls.maxDistance = 120;
+    this.controls.autoRotate = false;
+
+    const neighborhood = getNeighborhoodByBody(bodyId);
+    this.callbacks.onFlightStateChange?.({
+      active: true,
+      label: options?.label ?? neighborhood.name,
+      code: options?.code,
+    });
+
+    const targetLocal = localPoint.clone();
+    const pulseColor = options?.pulseColor ?? '#f5deb1';
+
+    this.flight = {
+      active: true,
+      elapsed: 0,
+      duration: Math.min(1.8, Math.max(1.05, 0.95 + travelDist * 0.06)),
+      fromPos,
+      midPos,
+      toPos,
+      fromTarget: this.controls.target.clone(),
+      toTarget: spotWorld,
+      isUnwrap: false,
+      fovBoost: Math.min(10, 4.5 + travelDist * 0.32),
+      warpStrength: Math.min(0.85, 0.28 + travelDist * 0.05),
+      arrivalAutoRotateSpeed: 0.18,
+      onArrive: () => {
+        this.spawnArrivalPulse(bodyId, targetLocal, pulseColor);
+        options?.onArrive?.();
+        this.callbacks.onFlightStateChange?.(null);
+      },
     };
   }
 
@@ -600,6 +841,7 @@ export class SpaceEngine {
     this.clearPickedSpot();
     this.isOverview = false;
     this.callbacks.onOverviewChange?.(false);
+    this.callbacks.onFlightStateChange?.(null);
     this.renderer.domElement.style.cursor = 'grab';
 
     this.inStageMode = true;
@@ -612,6 +854,7 @@ export class SpaceEngine {
     this.stageGroup.visible = true;
 
     this.clearStageAssets();
+    this.clearArrivalPulses();
 
     this.stageBackdrop = createStageBackdrop(this.stageBodyId, this.planetTextures);
     this.stageGroup.add(this.stageBackdrop.group);
@@ -646,9 +889,15 @@ export class SpaceEngine {
         fromTarget: startTarget,
         toTarget: closeTarget,
         isUnwrap: true,
+        fovBoost: 6.5,
+        warpStrength: 0.42,
+        arrivalAutoRotateSpeed: 0.45,
       };
     } else {
       this.flight = null;
+      this.camera.fov = this.baseFov;
+      this.camera.updateProjectionMatrix();
+      this.warpStreaks.visible = false;
       this.camera.position.copy(closePos);
       this.controls.target.copy(closeTarget);
       this.controls.autoRotate = true;
@@ -677,15 +926,27 @@ export class SpaceEngine {
     this.teardownStageMode();
 
     const anchor = BODY_ANCHORS[this.currentBody];
+    const fromPos = this.camera.position.clone();
+    const toPos = anchor.pos.clone().add(anchor.cameraOffset);
     this.flight = {
       active: true,
       elapsed: 0,
       duration: 1.1,
-      fromPos: this.camera.position.clone(),
-      toPos: anchor.pos.clone().add(anchor.cameraOffset),
+      fromPos,
+      midPos: this.computeSafeMidPos(
+        fromPos,
+        toPos,
+        anchor.pos,
+        this.currentBody === 'frontier' ? 0 : anchor.radius * 1.8,
+        new THREE.Vector3(0, 1, 0.5).normalize()
+      ),
+      toPos,
       fromTarget: this.controls.target.clone(),
       toTarget: anchor.pos.clone(),
       isUnwrap: false,
+      fovBoost: 4.5,
+      warpStrength: 0.25,
+      arrivalAutoRotateSpeed: 0.28,
     };
   }
 
@@ -693,6 +954,8 @@ export class SpaceEngine {
     this.inStageMode = false;
     this.stageVerticalOffset = 0;
     this.flight = null;
+    this.callbacks.onFlightStateChange?.(null);
+    this.warpStreaks.visible = false;
     this.controls.autoRotate = true;
     this.controls.autoRotateSpeed = 0.28;
     this.controls.minDistance = 1.8;
@@ -700,6 +963,7 @@ export class SpaceEngine {
 
     this.clearStageAssets();
     this.clearSparkBursts();
+    this.clearArrivalPulses();
 
     this.stageGroup.visible = false;
     this.solarSystem.group.visible = true;
@@ -842,7 +1106,12 @@ export class SpaceEngine {
     this.clearFeaturedMarkers();
     this.clearStageAssets();
     this.clearSparkBursts();
+    this.clearArrivalPulses();
     this.clearPickedSpot();
+
+    this.warpStreaks.geometry.dispose();
+    this.warpStreaksMat.dispose();
+    this.camera.remove(this.warpStreaks);
 
     for (const d of this.reticleDisposables) {
       d.dispose();
@@ -872,11 +1141,107 @@ export class SpaceEngine {
   }
 
   // ---------------------------------------------------------------------------
+  // Arrival Pulse Rings & Camera-Attached Warp Streaks
+  // ---------------------------------------------------------------------------
+  private spawnArrivalPulse(bodyId: BodyId, localPoint: THREE.Vector3, colorHex = '#f5deb1'): void {
+    if (this.disposed) return;
+    const bodyGroup = this.solarSystem.bodyGroups[bodyId];
+    const geom = new THREE.TorusGeometry(0.14, 0.009, 8, 40);
+    const mat = new THREE.MeshBasicMaterial({
+      color: colorHex,
+      transparent: true,
+      opacity: 0.85,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    const mesh = new THREE.Mesh(geom, mat);
+    bodyGroup.add(mesh);
+    mesh.position.copy(localPoint);
+    if (bodyId === 'saturn') {
+      mesh.rotation.set(-Math.PI / 2, 0, 0);
+    } else {
+      bodyGroup.updateWorldMatrix(true, false);
+      mesh.lookAt(bodyGroup.localToWorld(localPoint.clone().multiplyScalar(2)));
+    }
+    this.arrivalPulses.push({ mesh, age: 0, lifetime: 0.9 });
+  }
+
+  private updateArrivalPulses(dt: number): void {
+    for (let i = this.arrivalPulses.length - 1; i >= 0; i--) {
+      const pulse = this.arrivalPulses[i]!;
+      pulse.age += dt;
+      const p = pulse.age / pulse.lifetime;
+      if (p >= 1) {
+        pulse.mesh.parent?.remove(pulse.mesh);
+        pulse.mesh.geometry.dispose();
+        pulse.mesh.material.dispose();
+        this.arrivalPulses.splice(i, 1);
+        continue;
+      }
+      const ease = 1 - Math.pow(1 - p, 3);
+      pulse.mesh.scale.setScalar(1.0 + ease * 3.8);
+      pulse.mesh.material.opacity = 0.85 * Math.pow(1 - p, 1.5);
+    }
+  }
+
+  private clearArrivalPulses(): void {
+    for (const pulse of this.arrivalPulses) {
+      pulse.mesh.parent?.remove(pulse.mesh);
+      pulse.mesh.geometry.dispose();
+      pulse.mesh.material.dispose();
+    }
+    this.arrivalPulses.length = 0;
+  }
+
+  private updateWarpStreaks(dt: number, intensity: number): void {
+    if (intensity < 0.015) {
+      this.warpStreaks.visible = false;
+      return;
+    }
+
+    this.warpStreaks.visible = true;
+    this.warpStreaksMat.opacity = Math.min(0.46, intensity * 0.46);
+
+    const posAttr = this.warpStreaks.geometry.getAttribute('position') as THREE.BufferAttribute;
+    const arr = posAttr.array as Float32Array;
+    const length = 0.7 + intensity * 3.8;
+    const speedBase = 24 + intensity * 46;
+
+    for (let i = 0; i < this.warpStreakCount; i++) {
+      const i4 = i * 4;
+      const radius = this.warpStreakData[i4]!;
+      const angle = this.warpStreakData[i4 + 1]!;
+      let z = this.warpStreakData[i4 + 2]!;
+      const speed = this.warpStreakData[i4 + 3]!;
+
+      z += dt * speedBase * speed;
+      if (z > -1.2) {
+        z = -38.0 - Math.random() * 8.0;
+      }
+      this.warpStreakData[i4 + 2] = z;
+
+      const x = Math.cos(angle) * radius;
+      const y = Math.sin(angle) * radius;
+      const i6 = i * 6;
+      arr[i6] = x;
+      arr[i6 + 1] = y;
+      arr[i6 + 2] = z;
+      arr[i6 + 3] = x;
+      arr[i6 + 4] = y;
+      arr[i6 + 5] = z - length * speed;
+    }
+    posAttr.needsUpdate = true;
+  }
+
+  // ---------------------------------------------------------------------------
   // Internal Event Handlers & Render Loop
   // ---------------------------------------------------------------------------
   private handleControlStart = (): void => {
     if (this.flight && !this.flight.isUnwrap) {
       this.flight = null;
+      this.warpStreaks.visible = false;
+      this.callbacks.onFlightStateChange?.(null);
     }
   };
 
@@ -947,6 +1312,7 @@ export class SpaceEngine {
     if (bodyId === 'saturn') {
       reticle.rotation.set(-Math.PI / 2, 0, 0);
     } else {
+      bodyGroup.updateWorldMatrix(true, false);
       reticle.lookAt(bodyGroup.localToWorld(localPoint.clone().multiplyScalar(2)));
     }
     reticle.visible = true;
@@ -1018,6 +1384,14 @@ export class SpaceEngine {
     if (plot) {
       this.pinnedReticle.visible = false;
       this.callbacks.onPickEmptySpot?.(null);
+      const marker = this.featuredMarkers.find((m) => m.plot.id === plot.id);
+      if (marker) {
+        this.flyToSpot(plot.address.bodyId, marker.group.position.clone(), {
+          label: plot.recipe.dedication.headline,
+          code: plot.address.code,
+          pulseColor: plot.recipe.atmosphere.auraHex,
+        });
+      }
       this.callbacks.onSelectPlot?.(plot);
       return;
     }
@@ -1026,6 +1400,11 @@ export class SpaceEngine {
     if (orbitHit) {
       this.placeReticleOnBody(this.pinnedReticle, orbitHit.spot.bodyId, orbitHit.localPoint);
       this.hoverReticle.visible = false;
+      this.spawnArrivalPulse(orbitHit.spot.bodyId, orbitHit.localPoint, '#e6c78c');
+      this.flyToSpot(orbitHit.spot.bodyId, orbitHit.localPoint.clone(), {
+        label: getNeighborhoodByBody(orbitHit.spot.bodyId).name,
+        code: orbitHit.spot.code,
+      });
       this.callbacks.onPickEmptySpot?.(orbitHit.spot);
     }
   };
@@ -1050,35 +1429,59 @@ export class SpaceEngine {
   }
 
   private updateFlight(dt: number): void {
-    if (!this.flight || !this.flight.active) return;
+    if (!this.flight || !this.flight.active) {
+      this.updateWarpStreaks(dt, 0);
+      if (Math.abs(this.camera.fov - this.baseFov) > 0.05) {
+        this.camera.fov += (this.baseFov - this.camera.fov) * Math.min(1, dt * 8);
+        this.camera.updateProjectionMatrix();
+      } else if (this.camera.fov !== this.baseFov) {
+        this.camera.fov = this.baseFov;
+        this.camera.updateProjectionMatrix();
+      }
+      return;
+    }
 
-    this.flight.elapsed += dt;
-    const rawT = Math.min(1, this.flight.elapsed / this.flight.duration);
+    const activeFlight = this.flight;
+    activeFlight.elapsed += dt;
+    const rawT = Math.min(1, activeFlight.elapsed / activeFlight.duration);
+    const t = activeFlight.isUnwrap ? easeOutQuart(rawT) : easeInOutCubic(rawT);
 
-    if (this.flight.isUnwrap && this.flight.midPos) {
-      const t = easeOutQuart(rawT);
+    if (activeFlight.midPos) {
       const oneMinusT = 1 - t;
       this.camera.position
         .set(0, 0, 0)
-        .addScaledVector(this.flight.fromPos, oneMinusT * oneMinusT)
-        .addScaledVector(this.flight.midPos, 2 * oneMinusT * t)
-        .addScaledVector(this.flight.toPos, t * t);
+        .addScaledVector(activeFlight.fromPos, oneMinusT * oneMinusT)
+        .addScaledVector(activeFlight.midPos, 2 * oneMinusT * t)
+        .addScaledVector(activeFlight.toPos, t * t);
+    } else {
+      this.camera.position.lerpVectors(activeFlight.fromPos, activeFlight.toPos, t);
+    }
 
-      this.controls.target.lerpVectors(this.flight.fromTarget, this.flight.toTarget, t);
+    this.controls.target.lerpVectors(activeFlight.fromTarget, activeFlight.toTarget, t);
 
-      if (rawT >= 1) {
-        this.flight = null;
+    const pulseEnvelope = Math.sin(Math.PI * rawT);
+    const targetFov = this.baseFov + activeFlight.fovBoost * Math.pow(Math.max(0, pulseEnvelope), 1.25);
+    this.camera.fov = targetFov;
+    this.camera.updateProjectionMatrix();
+
+    const currentWarpIntensity = activeFlight.warpStrength * Math.max(0, pulseEnvelope);
+    this.updateWarpStreaks(dt, currentWarpIntensity);
+
+    if (rawT >= 1) {
+      this.flight = null;
+      this.camera.fov = this.baseFov;
+      this.camera.updateProjectionMatrix();
+      this.updateWarpStreaks(dt, 0);
+
+      if (activeFlight.arrivalAutoRotateSpeed !== undefined) {
         this.controls.autoRotate = true;
-        this.controls.autoRotateSpeed = 0.45;
+        this.controls.autoRotateSpeed = activeFlight.arrivalAutoRotateSpeed;
+      }
+
+      if (activeFlight.isUnwrap) {
         this.callbacks.onUnwrapComplete?.();
       }
-    } else {
-      const t = easeInOutCubic(rawT);
-      this.camera.position.lerpVectors(this.flight.fromPos, this.flight.toPos, t);
-      this.controls.target.lerpVectors(this.flight.fromTarget, this.flight.toTarget, t);
-      if (rawT >= 1) {
-        this.flight = null;
-      }
+      activeFlight.onArrive?.();
     }
   }
 
@@ -1121,6 +1524,7 @@ export class SpaceEngine {
     }
 
     this.updateSparkBursts(dt);
+    this.updateArrivalPulses(dt);
     this.updateFlight(dt);
     this.controls.update();
 

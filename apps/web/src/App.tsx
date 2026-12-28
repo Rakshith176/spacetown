@@ -20,7 +20,7 @@ import {
   type BodyId,
   type PlotRecord,
 } from '@spacetown/shared';
-import { SpaceEngine, type PickedOrbitSpot } from '@spacetown/engine';
+import { SpaceEngine, type FlightNavState, type PickedOrbitSpot } from '@spacetown/engine';
 import { cosmicAudio } from './audio';
 import { GiftStudio } from './components/GiftStudio';
 import { UnwrapOverlay } from './components/UnwrapOverlay';
@@ -40,6 +40,7 @@ export default function App() {
   const [isOverview, setIsOverview] = useState(false);
   const [selectedPlot, setSelectedPlot] = useState<PlotRecord | null>(null);
   const [pickedSpot, setPickedSpot] = useState<PickedOrbitSpot | null>(null);
+  const [navFlight, setNavFlight] = useState<FlightNavState | null>(null);
   const [unwrapPlot, setUnwrapPlot] = useState<PlotRecord | null>(null);
   const [isWarping, setIsWarping] = useState(false);
   const [studioSeedPlot, setStudioSeedPlot] = useState<PlotRecord | null>(null);
@@ -75,14 +76,19 @@ export default function App() {
         setPickedSpot(null);
         setSelectedPlot(plot);
         setActiveBody(plot.address.bodyId);
+        cosmicAudio.playWarp();
       },
       onPickEmptySpot: (spot) => {
         if (spot) {
           setSelectedPlot(null);
           setPickedSpot(spot);
+          cosmicAudio.playWarp();
         } else {
           setPickedSpot(null);
         }
+      },
+      onFlightStateChange: (state) => {
+        setNavFlight(state);
       },
       onOverviewChange: (overview) => {
         setIsOverview(overview);
@@ -370,6 +376,17 @@ export default function App() {
             </div>
           </header>
 
+          {/* Non-blocking navigation telemetry pill */}
+          {navFlight?.active && (
+            <div className="nav-flight-pill glass-panel" aria-live="polite">
+              <span className="nav-flight-dot" aria-hidden="true" />
+              <span className="nav-flight-label">Navigating to {navFlight.label}</span>
+              {navFlight.code && (
+                <span className="nav-flight-code font-mono">{navFlight.code}</span>
+              )}
+            </div>
+          )}
+
           {/* Selected Featured Plot Inspector */}
           {selectedPlot && selectedNeighborhood && selectedOccasion && (
             <aside className="inspector-card glass-panel hud-interactive">
@@ -385,7 +402,11 @@ export default function App() {
                 <button
                   type="button"
                   className="btn btn-ghost btn-icon btn-sm"
-                  onClick={() => setSelectedPlot(null)}
+                  onClick={() => {
+                    setSelectedPlot(null);
+                    cosmicAudio.playWarp();
+                    engineRef.current?.focusBody(activeBody);
+                  }}
                   aria-label="Close plot inspector"
                 >
                   <X size={16} />
@@ -485,6 +506,8 @@ export default function App() {
                   onClick={() => {
                     setPickedSpot(null);
                     engineRef.current?.clearPickedSpot();
+                    cosmicAudio.playWarp();
+                    engineRef.current?.focusBody(activeBody);
                   }}
                   aria-label="Clear selected coordinate"
                 >
