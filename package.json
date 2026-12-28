@@ -1,0 +1,11 @@
+{
+  "name": "spacetown",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm --filter @spacetown/web dev",
+    "build": "pnpm --filter @spacetown/web build",
+    "typecheck": "tsc -b packages/shared packages/engine apps/web"
+  }
+}
