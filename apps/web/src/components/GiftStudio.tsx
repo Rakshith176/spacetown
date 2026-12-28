@@ -28,12 +28,14 @@ import {
   type PlotRecord,
   type TerrariumBiome,
 } from '@spacetown/shared';
+import type { PickedOrbitSpot } from '@spacetown/engine';
 
 export type StudioTab = 'occasion' | 'spot' | 'design' | 'message';
 
 export interface GiftStudioProps {
   initialPlot?: PlotRecord | null;
   initialBodyId?: BodyId;
+  initialSpot?: PickedOrbitSpot | null;
   onClose: () => void;
   onPreviewPlot: (plot: PlotRecord) => void;
   onSelectBody: (bodyId: BodyId) => void;
@@ -76,6 +78,7 @@ function makeSeededSlot(bodyId: BodyId): {
 function createInitialDraft(
   initialPlot?: PlotRecord | null,
   initialBodyId?: BodyId,
+  initialSpot?: PickedOrbitSpot | null,
 ): DraftState {
   if (initialPlot) {
     return {
@@ -103,8 +106,14 @@ function createInitialDraft(
   }
 
   const preset = getOccasionPreset('anniversary');
-  const bodyId = initialBodyId ?? preset.recommendedBody;
-  const coords = makeSeededSlot(bodyId);
+  const bodyId = initialSpot?.bodyId ?? initialBodyId ?? preset.recommendedBody;
+  const coords = initialSpot
+    ? {
+        slotIndex: initialSpot.slotIndex,
+        thetaRad: initialSpot.thetaRad,
+        phiRad: initialSpot.phiRad,
+      }
+    : makeSeededSlot(bodyId);
 
   return {
     occasion: preset.id,
@@ -138,6 +147,7 @@ function slugify(value: string): string {
 export function GiftStudio({
   initialPlot,
   initialBodyId,
+  initialSpot,
   onClose,
   onPreviewPlot,
   onSelectBody,
@@ -145,7 +155,7 @@ export function GiftStudio({
 }: GiftStudioProps) {
   const [activeTab, setActiveTab] = useState<StudioTab>('occasion');
   const [draft, setDraft] = useState<DraftState>(() =>
-    createInitialDraft(initialPlot, initialBodyId),
+    createInitialDraft(initialPlot, initialBodyId, initialSpot),
   );
 
   const neighborhood = useMemo(
@@ -232,11 +242,19 @@ export function GiftStudio({
 
   const applyOccasion = (occasionId: OccasionId) => {
     const p = getOccasionPreset(occasionId);
-    const coords = makeSeededSlot(p.recommendedBody);
+    const keepPickedSpot = Boolean(initialSpot);
+    const nextBody = keepPickedSpot ? draft.bodyId : p.recommendedBody;
+    const coords = keepPickedSpot
+      ? {
+          slotIndex: draft.slotIndex,
+          thetaRad: draft.thetaRad,
+          phiRad: draft.phiRad,
+        }
+      : makeSeededSlot(nextBody);
     setDraft((prev) => ({
       ...prev,
       occasion: p.id,
-      bodyId: p.recommendedBody,
+      bodyId: nextBody,
       kit: p.monument,
       biome: p.biome ?? prev.biome,
       metalFinish: p.metalFinish,
@@ -246,7 +264,7 @@ export function GiftStudio({
       headline: p.headline,
       ...coords,
     }));
-    onSelectBody(p.recommendedBody);
+    onSelectBody(nextBody);
   };
 
   const applyNeighborhood = (bodyId: BodyId) => {
@@ -263,6 +281,7 @@ export function GiftStudio({
 
   return (
     <aside className="studio-drawer glass-panel hud-interactive" aria-label="Gift Studio">
+      <div className="studio-drag-handle" aria-hidden="true" />
       <div className="studio-header">
         <div>
           <div className="eyebrow">Gift Studio</div>

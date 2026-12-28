@@ -2,7 +2,9 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import {
   decodeSectorTile,
+  formatCelestialCode,
   generateBodyTileBuffer,
+  getNeighborhoodByBody,
   getPalette,
   type BodyId,
   type LivingPlotRecipe,
@@ -10,12 +12,16 @@ import {
 } from '@spacetown/shared';
 import {
   BODY_ANCHORS,
+  SOLAR_OVERVIEW_VIEW,
   SUN_DIRECTION,
+  SUN_POS,
   createDeepStarfield,
+  createMilkyWayDome,
   createPlanetTextures,
   createSolarSystem,
   createStageBackdrop,
   disposePlanetTextures,
+  type MilkyWayDomeHandle,
   type PlanetTextures,
   type SolarSystemHandle,
   type StageBackdropHandle,
@@ -23,10 +29,20 @@ import {
 } from './planets';
 import { buildMonument, type MonumentHandle } from './monuments';
 
+export interface PickedOrbitSpot {
+  bodyId: BodyId;
+  thetaRad: number;
+  phiRad: number;
+  slotIndex: number;
+  code: string;
+}
+
 export interface SpaceEngineCallbacks {
   onSelectPlot?: (plot: PlotRecord) => void;
   onHoverPlot?: (plot: PlotRecord | null) => void;
   onBodyChange?: (bodyId: BodyId) => void;
+  onOverviewChange?: (isOverview: boolean) => void;
+  onPickEmptySpot?: (spot: PickedOrbitSpot | null) => void;
   onUnwrapComplete?: () => void;
 }
 
@@ -89,8 +105,12 @@ export class SpaceEngine {
   private readonly controls: OrbitControls;
 
   private readonly planetTextures: PlanetTextures;
+  private readonly milkyWay: MilkyWayDomeHandle;
   private readonly starfield: StarfieldHandle;
   private readonly solarSystem: SolarSystemHandle;
+
+  private readonly sunPointLight: THREE.PointLight;
+  private readonly stageSunLight: THREE.DirectionalLight;
 
   private readonly tileGroups: THREE.Points[] = [];
   private readonly tileDisposables: Array<{ dispose: () => void }> = [];
@@ -99,12 +119,18 @@ export class SpaceEngine {
   private readonly featuredMarkers: FeaturedMarker[] = [];
   private readonly hitTargets: THREE.Mesh[] = [];
 
+  // Interactive empty-orbit targeting reticles
+  private readonly hoverReticle: THREE.Group;
+  private readonly pinnedReticle: THREE.Group;
+  private readonly reticleDisposables: Array<{ dispose: () => void }> = [];
+
   // Floating-origin monument stage
   private readonly stageGroup = new THREE.Group();
   private readonly stageLight: THREE.PointLight;
   private stageMonument: MonumentHandle | null = null;
   private stageBackdrop: StageBackdropHandle | null = null;
   private stageBodyId: BodyId = 'earth';
+  private stageVerticalOffset = 0;
   private inStageMode = false;
 
   // Celebratory spark bursts
@@ -112,12 +138,12 @@ export class SpaceEngine {
 
   // Navigation & interaction state
   private currentBody: BodyId = 'earth';
+  private isOverview = false;
   private flight: CameraFlight | null = null;
   private hoveredPlotId: number | null = null;
   private pointerDownPos: { x: number; y: number } | null = null;
   private readonly raycaster = new THREE.Raycaster();
   private readonly pointerNdc = new THREE.Vector2();
-
   private readonly resizeObserver: ResizeObserver;
   private rafId: number | null = null;
   private disposed = false;
@@ -147,9 +173,9 @@ export class SpaceEngine {
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color('#03050c');
+    this.scene.background = new THREE.Color('#02040a');
 
-    this.camera = new THREE.PerspectiveCamera(46, width / height, 0.1, 450);
+    this.camera = new THREE.PerspectiveCamera(46, width / height, 0.1, 900);
     const earthAnchor = BODY_ANCHORS.earth;
     this.camera.position.copy(earthAnchor.pos).add(earthAnchor.cameraOffset);
 
@@ -160,35 +186,48 @@ export class SpaceEngine {
     this.controls.zoomSpeed = 0.85;
     this.controls.panSpeed = 0.65;
     this.controls.minDistance = 1.8;
-    this.controls.maxDistance = 58;
+    this.controls.maxDistance = 120;
     this.controls.autoRotate = true;
-    this.controls.autoRotateSpeed = 0.35;
+    this.controls.autoRotateSpeed = 0.28;
     this.controls.target.copy(earthAnchor.pos);
     this.controls.update();
 
-    // Cinematic solar lighting
-    const hemiLight = new THREE.HemisphereLight('#8fb8ff', '#0b0e18', 0.48);
+    // Macro heliocentric illumination from the Sun at (0, 0, 0)
+    const hemiLight = new THREE.HemisphereLight('#8fb8ff', '#0a0d16', 0.34);
     this.scene.add(hemiLight);
 
-    const sunLight = new THREE.DirectionalLight('#fff6e9', 2.85);
-    sunLight.position.copy(SUN_DIRECTION).multiplyScalar(40);
-    this.scene.add(sunLight);
+    this.sunPointLight = new THREE.PointLight('#fff6e9', 3.4, 0, 0);
+    this.sunPointLight.position.copy(SUN_POS);
+    this.scene.add(this.sunPointLight);
 
-    const rimLight = new THREE.DirectionalLight('#6088d8', 0.62);
-    rimLight.position.set(-18, -6, -16);
-    this.scene.add(rimLight);
+    // Floating-origin stage studio lighting (active only inside stage mode)
+    this.stageSunLight = new THREE.DirectionalLight('#fff6e9', 2.8);
+    this.stageSunLight.position.copy(SUN_DIRECTION).multiplyScalar(28);
+    this.stageGroup.add(this.stageSunLight);
 
-    this.stageLight = new THREE.PointLight('#fff3e0', 5.5, 14, 1.4);
+    this.stageLight = new THREE.PointLight('#fff3e0', 5.2, 14, 1.4);
     this.stageLight.position.set(2.4, 2.2, 3.0);
     this.stageGroup.add(this.stageLight);
 
-    // Procedural planet textures, deep starfield, and macro solar system
+    // Procedural planet textures, Milky Way galactic dome, deep starfield, and solar system
     this.planetTextures = createPlanetTextures();
-    this.starfield = createDeepStarfield(this.planetTextures.starSprite, 4500);
+    this.milkyWay = createMilkyWayDome();
+    this.scene.add(this.milkyWay.mesh);
+
+    this.starfield = createDeepStarfield(this.planetTextures.starSprite, 5500);
     this.scene.add(this.starfield.points);
 
     this.solarSystem = createSolarSystem(this.planetTextures);
     this.scene.add(this.solarSystem.group);
+
+    // Empty-orbit targeting reticles
+    this.hoverReticle = this.createReticleGroup(0.16, 0.009, '#e6c78c', 0.65, false);
+    this.hoverReticle.visible = false;
+    this.scene.add(this.hoverReticle);
+
+    this.pinnedReticle = this.createReticleGroup(0.2, 0.012, '#f5deb1', 0.96, true);
+    this.pinnedReticle.visible = false;
+    this.scene.add(this.pinnedReticle);
 
     this.stageGroup.visible = false;
     this.scene.add(this.stageGroup);
@@ -209,6 +248,54 @@ export class SpaceEngine {
 
     this.lastTime = performance.now();
     this.animate();
+  }
+
+  private createReticleGroup(
+    radius: number,
+    tube: number,
+    colorHex: string,
+    opacity: number,
+    withOuterRing: boolean
+  ): THREE.Group {
+    const g = new THREE.Group();
+    const ringGeom = new THREE.TorusGeometry(radius, tube, 10, 36);
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: colorHex,
+      transparent: true,
+      opacity,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    const ring = new THREE.Mesh(ringGeom, ringMat);
+    g.add(ring);
+    this.reticleDisposables.push(ringGeom, ringMat);
+
+    const dotGeom = new THREE.SphereGeometry(tube * 2.2, 10, 8);
+    const dotMat = new THREE.MeshBasicMaterial({
+      color: '#fff9ec',
+      transparent: true,
+      opacity: Math.min(1, opacity + 0.15),
+      depthWrite: false,
+      toneMapped: false,
+    });
+    const dot = new THREE.Mesh(dotGeom, dotMat);
+    g.add(dot);
+    this.reticleDisposables.push(dotGeom, dotMat);
+
+    if (withOuterRing) {
+      const outerGeom = new THREE.TorusGeometry(radius * 1.48, tube * 0.55, 8, 42);
+      const outerMat = new THREE.MeshBasicMaterial({
+        color: colorHex,
+        transparent: true,
+        opacity: opacity * 0.42,
+        depthWrite: false,
+      });
+      const outer = new THREE.Mesh(outerGeom, outerMat);
+      g.add(outer);
+      this.reticleDisposables.push(outerGeom, outerMat);
+    }
+
+    return g;
   }
 
   // ---------------------------------------------------------------------------
@@ -420,16 +507,52 @@ export class SpaceEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // Body Focus & Camera Flight
+  // Solar System Overview, Body Focus & Empty-Orbit Picking
   // ---------------------------------------------------------------------------
+  public focusOverview(): void {
+    if (this.disposed) return;
+    if (this.inStageMode) {
+      this.teardownStageMode();
+    }
+
+    this.clearPickedSpot();
+    this.isOverview = true;
+    this.callbacks.onOverviewChange?.(true);
+
+    this.controls.minDistance = 12;
+    this.controls.maxDistance = 195;
+    this.controls.autoRotate = true;
+    this.controls.autoRotateSpeed = 0.14;
+
+    this.flight = {
+      active: true,
+      elapsed: 0,
+      duration: 1.6,
+      fromPos: this.camera.position.clone(),
+      toPos: SOLAR_OVERVIEW_VIEW.pos.clone(),
+      fromTarget: this.controls.target.clone(),
+      toTarget: SOLAR_OVERVIEW_VIEW.target.clone(),
+      isUnwrap: false,
+    };
+  }
+
   public focusBody(bodyId: BodyId): void {
     if (this.disposed) return;
     if (this.inStageMode) {
       this.teardownStageMode();
     }
 
+    this.clearPickedSpot();
+    this.isOverview = false;
+    this.callbacks.onOverviewChange?.(false);
+
     this.currentBody = bodyId;
     this.callbacks.onBodyChange?.(bodyId);
+
+    this.controls.minDistance = 1.8;
+    this.controls.maxDistance = 120;
+    this.controls.autoRotate = true;
+    this.controls.autoRotateSpeed = 0.28;
 
     const anchor = BODY_ANCHORS[bodyId];
     const toTarget = anchor.pos.clone();
@@ -447,6 +570,25 @@ export class SpaceEngine {
     };
   }
 
+  public clearPickedSpot(): void {
+    this.hoverReticle.visible = false;
+    this.pinnedReticle.visible = false;
+    if (this.pinnedReticle.parent !== this.scene) {
+      this.scene.add(this.pinnedReticle);
+    }
+  }
+
+  public setStageVerticalOffset(offsetY: number): void {
+    this.stageVerticalOffset = offsetY;
+    if (this.stageMonument) {
+      this.stageMonument.group.position.y = -0.05 + this.stageVerticalOffset;
+    }
+    if (this.inStageMode && !this.flight?.isUnwrap) {
+      this.controls.target.y = this.stageVerticalOffset * 0.55;
+      this.controls.update();
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Floating-Origin Monument Stage & 5-Second Cinematic Unwrap
   // ---------------------------------------------------------------------------
@@ -455,7 +597,10 @@ export class SpaceEngine {
 
     this.hoveredPlotId = null;
     this.callbacks.onHoverPlot?.(null);
-    this.container.style.cursor = 'grab';
+    this.clearPickedSpot();
+    this.isOverview = false;
+    this.callbacks.onOverviewChange?.(false);
+    this.renderer.domElement.style.cursor = 'grab';
 
     this.inStageMode = true;
     this.stageBodyId = plot.address.bodyId;
@@ -463,6 +608,7 @@ export class SpaceEngine {
     this.callbacks.onBodyChange?.(plot.address.bodyId);
 
     this.solarSystem.group.visible = false;
+    this.sunPointLight.visible = false;
     this.stageGroup.visible = true;
 
     this.clearStageAssets();
@@ -471,14 +617,14 @@ export class SpaceEngine {
     this.stageGroup.add(this.stageBackdrop.group);
 
     this.stageMonument = buildMonument(plot.recipe);
-    this.stageMonument.group.position.set(0, -0.05, 0);
+    this.stageMonument.group.position.set(0, -0.05 + this.stageVerticalOffset, 0);
     this.stageGroup.add(this.stageMonument.group);
 
     this.controls.minDistance = 2.0;
     this.controls.maxDistance = 8.5;
 
-    const closeTarget = new THREE.Vector3(0, 0, 0);
-    const closePos = new THREE.Vector3(0.45, 0.38, 3.65);
+    const closeTarget = new THREE.Vector3(0, this.stageVerticalOffset * 0.55, 0);
+    const closePos = new THREE.Vector3(0.45, 0.38 + this.stageVerticalOffset * 0.35, 3.65);
 
     if (cinematicUnwrap) {
       this.controls.autoRotate = false;
@@ -521,7 +667,7 @@ export class SpaceEngine {
     }
 
     this.stageMonument = buildMonument(recipe);
-    this.stageMonument.group.position.set(0, -0.05, 0);
+    this.stageMonument.group.position.set(0, -0.05 + this.stageVerticalOffset, 0);
     this.stageGroup.add(this.stageMonument.group);
   }
 
@@ -545,16 +691,19 @@ export class SpaceEngine {
 
   private teardownStageMode(): void {
     this.inStageMode = false;
+    this.stageVerticalOffset = 0;
     this.flight = null;
-    this.controls.autoRotate = false;
+    this.controls.autoRotate = true;
+    this.controls.autoRotateSpeed = 0.28;
     this.controls.minDistance = 1.8;
-    this.controls.maxDistance = 58;
+    this.controls.maxDistance = 120;
 
     this.clearStageAssets();
     this.clearSparkBursts();
 
     this.stageGroup.visible = false;
     this.solarSystem.group.visible = true;
+    this.sunPointLight.visible = true;
   }
 
   private clearStageAssets(): void {
@@ -693,6 +842,12 @@ export class SpaceEngine {
     this.clearFeaturedMarkers();
     this.clearStageAssets();
     this.clearSparkBursts();
+    this.clearPickedSpot();
+
+    for (const d of this.reticleDisposables) {
+      d.dispose();
+    }
+    this.reticleDisposables.length = 0;
 
     for (const pts of this.tileGroups) {
       pts.parent?.remove(pts);
@@ -704,6 +859,7 @@ export class SpaceEngine {
     }
     this.tileDisposables.length = 0;
 
+    this.milkyWay.dispose();
     this.starfield.dispose();
     this.solarSystem.dispose();
     disposePlanetTextures(this.planetTextures);
@@ -719,8 +875,6 @@ export class SpaceEngine {
   // Internal Event Handlers & Render Loop
   // ---------------------------------------------------------------------------
   private handleControlStart = (): void => {
-    // Allow user to interrupt non-unwrap camera flight immediately;
-    // during cinematic unwrap, keep smooth direction or let user take over cleanly
     if (this.flight && !this.flight.isUnwrap) {
       this.flight = null;
     }
@@ -732,14 +886,70 @@ export class SpaceEngine {
     this.pointerNdc.y = -((e.clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1;
   }
 
+  private pickOverviewBody(e: PointerEvent): BodyId | null {
+    if (!this.isOverview || this.inStageMode) return null;
+    this.updatePointerNdc(e);
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+    const hits = this.raycaster.intersectObjects(this.solarSystem.planetHitTargets, false);
+    if (hits.length === 0) return null;
+    return (hits[0]!.object.userData.bodyId as BodyId | undefined) ?? null;
+  }
+
   private pickPlot(e: PointerEvent): PlotRecord | null {
-    if (this.inStageMode || this.hitTargets.length === 0) return null;
+    if (this.inStageMode || this.isOverview || this.hitTargets.length === 0) return null;
     this.updatePointerNdc(e);
     this.raycaster.setFromCamera(this.pointerNdc, this.camera);
     const hits = this.raycaster.intersectObjects(this.hitTargets, false);
     if (hits.length === 0) return null;
     const plot = hits[0]!.object.userData.plot as PlotRecord | undefined;
     return plot ?? null;
+  }
+
+  private raycastOrbitSpot(
+    e: PointerEvent
+  ): { spot: PickedOrbitSpot; localPoint: THREE.Vector3 } | null {
+    if (this.inStageMode || this.isOverview) return null;
+    const bodyId = this.currentBody;
+    const pickTarget = this.solarSystem.orbitPickTargets[bodyId];
+    const bodyGroup = this.solarSystem.bodyGroups[bodyId];
+
+    this.updatePointerNdc(e);
+    this.raycaster.setFromCamera(this.pointerNdc, this.camera);
+    const hits = this.raycaster.intersectObject(pickTarget, false);
+    if (hits.length === 0) return null;
+
+    const worldPoint = hits[0]!.point;
+    const localPoint = bodyGroup.worldToLocal(worldPoint.clone());
+    const TWO_PI = Math.PI * 2;
+    const thetaRad = Number((((Math.atan2(localPoint.z, localPoint.x) % TWO_PI) + TWO_PI) % TWO_PI).toFixed(4));
+    const radius = Math.max(0.001, localPoint.length());
+    const phiRad = Number(Math.asin(Math.max(-1, Math.min(1, localPoint.y / radius))).toFixed(4));
+
+    const neighborhood = getNeighborhoodByBody(bodyId);
+    const normTheta = thetaRad / TWO_PI;
+    const normPhi = (phiRad + Math.PI / 2) / Math.PI;
+    const rawSlot = Math.floor(((normTheta * 0.72 + normPhi * 0.28) % 1) * neighborhood.totalSlots);
+    const slotIndex = Math.max(1, Math.min(neighborhood.totalSlots, rawSlot + 1));
+    const code = formatCelestialCode(bodyId, slotIndex, thetaRad);
+
+    return {
+      spot: { bodyId, thetaRad, phiRad, slotIndex, code },
+      localPoint,
+    };
+  }
+
+  private placeReticleOnBody(reticle: THREE.Group, bodyId: BodyId, localPoint: THREE.Vector3): void {
+    const bodyGroup = this.solarSystem.bodyGroups[bodyId];
+    if (reticle.parent !== bodyGroup) {
+      bodyGroup.add(reticle);
+    }
+    reticle.position.copy(localPoint);
+    if (bodyId === 'saturn') {
+      reticle.rotation.set(-Math.PI / 2, 0, 0);
+    } else {
+      reticle.lookAt(bodyGroup.localToWorld(localPoint.clone().multiplyScalar(2)));
+    }
+    reticle.visible = true;
   }
 
   private handlePointerDown = (e: PointerEvent): void => {
@@ -752,7 +962,15 @@ export class SpaceEngine {
         this.hoveredPlotId = null;
         this.callbacks.onHoverPlot?.(null);
       }
+      this.hoverReticle.visible = false;
       this.renderer.domElement.style.cursor = 'grab';
+      return;
+    }
+
+    if (this.isOverview) {
+      this.hoverReticle.visible = false;
+      const hitBody = this.pickOverviewBody(e);
+      this.renderer.domElement.style.cursor = hitBody ? 'pointer' : 'grab';
       return;
     }
 
@@ -762,7 +980,21 @@ export class SpaceEngine {
       this.hoveredPlotId = nextId;
       this.callbacks.onHoverPlot?.(plot);
     }
-    this.renderer.domElement.style.cursor = plot ? 'pointer' : 'grab';
+
+    if (plot) {
+      this.hoverReticle.visible = false;
+      this.renderer.domElement.style.cursor = 'pointer';
+      return;
+    }
+
+    const orbitHit = this.raycastOrbitSpot(e);
+    if (orbitHit) {
+      this.placeReticleOnBody(this.hoverReticle, orbitHit.spot.bodyId, orbitHit.localPoint);
+      this.renderer.domElement.style.cursor = 'crosshair';
+    } else {
+      this.hoverReticle.visible = false;
+      this.renderer.domElement.style.cursor = 'grab';
+    }
   };
 
   private handlePointerUp = (e: PointerEvent): void => {
@@ -771,17 +1003,36 @@ export class SpaceEngine {
     const dy = e.clientY - this.pointerDownPos.y;
     this.pointerDownPos = null;
 
-    // Distinguish click from camera orbit drag
+    // Distinguish tap/click from camera orbit drag
     if (dx * dx + dy * dy > 36) return;
+
+    if (this.isOverview) {
+      const hitBody = this.pickOverviewBody(e);
+      if (hitBody) {
+        this.focusBody(hitBody);
+      }
+      return;
+    }
 
     const plot = this.pickPlot(e);
     if (plot) {
+      this.pinnedReticle.visible = false;
+      this.callbacks.onPickEmptySpot?.(null);
       this.callbacks.onSelectPlot?.(plot);
+      return;
+    }
+
+    const orbitHit = this.raycastOrbitSpot(e);
+    if (orbitHit) {
+      this.placeReticleOnBody(this.pinnedReticle, orbitHit.spot.bodyId, orbitHit.localPoint);
+      this.hoverReticle.visible = false;
+      this.callbacks.onPickEmptySpot?.(orbitHit.spot);
     }
   };
 
   private handlePointerLeave = (): void => {
     this.pointerDownPos = null;
+    this.hoverReticle.visible = false;
     if (this.hoveredPlotId !== null) {
       this.hoveredPlotId = null;
       this.callbacks.onHoverPlot?.(null);
@@ -805,7 +1056,6 @@ export class SpaceEngine {
     const rawT = Math.min(1, this.flight.elapsed / this.flight.duration);
 
     if (this.flight.isUnwrap && this.flight.midPos) {
-      // Smooth 5s Bezier sweep from wide space to golden close-up
       const t = easeOutQuart(rawT);
       const oneMinusT = 1 - t;
       this.camera.position
@@ -859,6 +1109,11 @@ export class SpaceEngine {
         m.coreMesh.rotation.y += dt * 1.2;
         m.ringMesh.rotation.z -= dt * 0.9;
         m.haloSprite.material.opacity = isHovered ? 1.0 : 0.78 + 0.18 * Math.sin(this.elapsed * 2.5 + m.phase);
+      }
+
+      if (this.pinnedReticle.visible) {
+        const pScale = 1 + 0.12 * Math.sin(this.elapsed * 3.8);
+        this.pinnedReticle.scale.setScalar(pScale);
       }
     } else {
       this.stageBackdrop?.update(this.elapsed, dt);

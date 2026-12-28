@@ -6,6 +6,8 @@ import {
   Download,
   Flame,
   Sparkles,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import {
@@ -18,7 +20,8 @@ import {
   type BodyId,
   type PlotRecord,
 } from '@spacetown/shared';
-import { SpaceEngine } from '@spacetown/engine';
+import { SpaceEngine, type PickedOrbitSpot } from '@spacetown/engine';
+import { cosmicAudio } from './audio';
 import { GiftStudio } from './components/GiftStudio';
 import { UnwrapOverlay } from './components/UnwrapOverlay';
 import { downloadCelestialDeed } from './deedCard';
@@ -34,16 +37,21 @@ export default function App() {
   );
   const [mode, setMode] = useState<AppMode>('explore');
   const [activeBody, setActiveBody] = useState<BodyId>('earth');
+  const [isOverview, setIsOverview] = useState(false);
   const [selectedPlot, setSelectedPlot] = useState<PlotRecord | null>(null);
+  const [pickedSpot, setPickedSpot] = useState<PickedOrbitSpot | null>(null);
   const [unwrapPlot, setUnwrapPlot] = useState<PlotRecord | null>(null);
   const [isWarping, setIsWarping] = useState(false);
   const [studioSeedPlot, setStudioSeedPlot] = useState<PlotRecord | null>(null);
+  const [studioSeedSpot, setStudioSeedSpot] = useState<PickedOrbitSpot | null>(null);
   const [claimedPlot, setClaimedPlot] = useState<PlotRecord | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [soundOn, setSoundOn] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
   const studioBodyRef = useRef<BodyId>('earth');
+  const studioStageEnteredRef = useRef(false);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -64,8 +72,24 @@ export default function App() {
     const initialPlots = generateFeaturedPlots();
     const engine = new SpaceEngine(host, {
       onSelectPlot: (plot) => {
+        setPickedSpot(null);
         setSelectedPlot(plot);
         setActiveBody(plot.address.bodyId);
+      },
+      onPickEmptySpot: (spot) => {
+        if (spot) {
+          setSelectedPlot(null);
+          setPickedSpot(spot);
+        } else {
+          setPickedSpot(null);
+        }
+      },
+      onOverviewChange: (overview) => {
+        setIsOverview(overview);
+        if (overview) {
+          setSelectedPlot(null);
+          setPickedSpot(null);
+        }
       },
       onBodyChange: (bodyId) => {
         setActiveBody(bodyId);
@@ -78,7 +102,6 @@ export default function App() {
     engine.setFeaturedPlots(initialPlots);
     engineRef.current = engine;
 
-    // Check URL for shared gift link (?gift=...)
     const params = new URLSearchParams(window.location.search);
     const giftParam = params.get('gift');
     if (giftParam) {
@@ -105,24 +128,55 @@ export default function App() {
     };
   }, []);
 
+  const handleToggleSound = useCallback(() => {
+    const nowOn = cosmicAudio.toggle();
+    setSoundOn(nowOn);
+    showToast(nowOn ? 'Cosmic ambience enabled' : 'Sound muted');
+  }, [showToast]);
+
+  const handleFocusOverview = useCallback(() => {
+    setSelectedPlot(null);
+    setPickedSpot(null);
+    setIsOverview(true);
+    cosmicAudio.playWarp();
+    engineRef.current?.focusOverview();
+  }, []);
+
   const handleFocusBody = useCallback((bodyId: BodyId) => {
+    setIsOverview(false);
     setActiveBody(bodyId);
     setSelectedPlot(null);
+    setPickedSpot(null);
+    cosmicAudio.playWarp();
     engineRef.current?.focusBody(bodyId);
   }, []);
 
   const handleOpenStudio = useCallback(
-    (seedPlot: PlotRecord | null = null) => {
+    (seedPlot: PlotRecord | null = null, seedSpot: PickedOrbitSpot | null = null) => {
       setClaimedPlot(null);
       setStudioSeedPlot(seedPlot);
+      setStudioSeedSpot(seedSpot);
       setSelectedPlot(null);
+      setPickedSpot(null);
       setMode('studio');
+
+      const engine = engineRef.current;
+      if (!engine) return;
+      engine.clearPickedSpot();
+      engine.setStageVerticalOffset(window.innerWidth <= 768 ? 0.55 : 0);
+
       if (seedPlot) {
         studioBodyRef.current = seedPlot.address.bodyId;
+        studioStageEnteredRef.current = true;
         setActiveBody(seedPlot.address.bodyId);
-        engineRef.current?.enterPlotStage(seedPlot, false);
+        engine.enterPlotStage(seedPlot, false);
+      } else if (seedSpot) {
+        studioBodyRef.current = seedSpot.bodyId;
+        studioStageEnteredRef.current = false;
+        setActiveBody(seedSpot.bodyId);
       } else {
         studioBodyRef.current = activeBody;
+        studioStageEnteredRef.current = false;
       }
     },
     [activeBody],
@@ -131,6 +185,9 @@ export default function App() {
   const handleCloseStudio = useCallback(() => {
     setMode('explore');
     setStudioSeedPlot(null);
+    setStudioSeedSpot(null);
+    studioStageEnteredRef.current = false;
+    engineRef.current?.setStageVerticalOffset(0);
     engineRef.current?.exitPlotStage();
     engineRef.current?.focusBody(activeBody);
   }, [activeBody]);
@@ -138,8 +195,10 @@ export default function App() {
   const handleStudioPreviewPlot = useCallback((plot: PlotRecord) => {
     const engine = engineRef.current;
     if (!engine) return;
-    if (plot.address.bodyId !== studioBodyRef.current) {
+    engine.setStageVerticalOffset(window.innerWidth <= 768 ? 0.55 : 0);
+    if (!studioStageEnteredRef.current || plot.address.bodyId !== studioBodyRef.current) {
       studioBodyRef.current = plot.address.bodyId;
+      studioStageEnteredRef.current = true;
       setActiveBody(plot.address.bodyId);
       engine.enterPlotStage(plot, false);
     } else {
@@ -154,11 +213,14 @@ export default function App() {
 
   const handleOpenUnwrap = useCallback((plot: PlotRecord) => {
     setSelectedPlot(null);
+    setPickedSpot(null);
     setClaimedPlot(null);
     setUnwrapPlot(plot);
     setActiveBody(plot.address.bodyId);
     setMode('unwrap');
     setIsWarping(true);
+    cosmicAudio.playUnwrapChime();
+    engineRef.current?.setStageVerticalOffset(0);
     engineRef.current?.enterPlotStage(plot, true);
   }, []);
 
@@ -166,18 +228,19 @@ export default function App() {
     setMode('explore');
     setIsWarping(false);
     setUnwrapPlot(null);
-    // Clear ?gift param gently so reloading returns to explorer
     if (window.location.search.includes('gift=')) {
       const url = new URL(window.location.href);
       url.searchParams.delete('gift');
       window.history.replaceState({}, '', url.toString());
     }
+    engineRef.current?.setStageVerticalOffset(0);
     engineRef.current?.exitPlotStage();
     engineRef.current?.focusBody(activeBody);
   }, [activeBody]);
 
   const handleLeaveSpark = useCallback(() => {
     if (!unwrapPlot) return;
+    cosmicAudio.playSpark();
     engineRef.current?.emitSparkBurst(unwrapPlot.recipe.atmosphere.auraHex);
     setUnwrapPlot((prev) =>
       prev ? { ...prev, sparks: prev.sparks + 1 } : null,
@@ -192,8 +255,11 @@ export default function App() {
 
   const handleClaim = useCallback(
     (plot: PlotRecord) => {
-      setFeaturedPlots((prev) => [plot, ...prev]);
-      engineRef.current?.setFeaturedPlots([plot, ...featuredPlots]);
+      const nextPlots = [plot, ...featuredPlots];
+      setFeaturedPlots(nextPlots);
+      engineRef.current?.setFeaturedPlots(nextPlots);
+      engineRef.current?.setStageVerticalOffset(0);
+      cosmicAudio.playSpark();
       engineRef.current?.emitSparkBurst(plot.recipe.atmosphere.auraHex);
       setClaimedPlot(plot);
       setCopiedLink(false);
@@ -236,11 +302,15 @@ export default function App() {
     }
   };
 
+  const activeNeighborhood = getNeighborhoodByBody(activeBody);
   const selectedNeighborhood = selectedPlot
     ? getNeighborhoodByBody(selectedPlot.address.bodyId)
     : null;
   const selectedOccasion = selectedPlot
     ? getOccasionPreset(selectedPlot.recipe.occasion)
+    : null;
+  const pickedNeighborhood = pickedSpot
+    ? getNeighborhoodByBody(pickedSpot.bodyId)
     : null;
 
   return (
@@ -257,11 +327,24 @@ export default function App() {
               <div className="brand-orbit-mark" aria-hidden="true" />
               <div className="brand-wordmark">
                 <span className="brand-title">SPACETOWN</span>
-                <span className="brand-era">Genesis Era • 2027</span>
+                <span className="brand-era">
+                  {isOverview
+                    ? 'Solar System • 8 Worlds'
+                    : `${activeNeighborhood.name} • ${activeNeighborhood.distanceLabel}`}
+                </span>
               </div>
             </div>
 
             <div className="top-actions hud-interactive">
+              <button
+                type="button"
+                className="btn btn-glass btn-icon btn-sm"
+                onClick={handleToggleSound}
+                aria-label={soundOn ? 'Mute cosmic audio' : 'Enable cosmic audio'}
+                title={soundOn ? 'Mute cosmic audio' : 'Enable cosmic audio'}
+              >
+                {soundOn ? <Volume2 size={15} /> : <VolumeX size={15} />}
+              </button>
               <button
                 type="button"
                 className="btn btn-glass btn-sm"
@@ -279,7 +362,7 @@ export default function App() {
               <button
                 type="button"
                 className="btn btn-gold btn-sm"
-                onClick={() => handleOpenStudio(null)}
+                onClick={() => handleOpenStudio(null, null)}
               >
                 <Sparkles size={14} />
                 <span>Gift a Spot</span>
@@ -378,9 +461,87 @@ export default function App() {
                 <button
                   type="button"
                   className="btn btn-glass"
-                  onClick={() => handleOpenStudio(selectedPlot)}
+                  onClick={() => handleOpenStudio(selectedPlot, null)}
                 >
                   Customize
+                </button>
+              </div>
+            </aside>
+          )}
+
+          {/* Available Empty-Orbit Spot Inspector */}
+          {!selectedPlot && pickedSpot && pickedNeighborhood && (
+            <aside className="inspector-card glass-panel hud-interactive">
+              <div className="inspector-header">
+                <div>
+                  <div className="eyebrow">Available Coordinate</div>
+                  <h2 className="inspector-title font-serif">
+                    {pickedNeighborhood.name}
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon btn-sm"
+                  onClick={() => {
+                    setPickedSpot(null);
+                    engineRef.current?.clearPickedSpot();
+                  }}
+                  aria-label="Clear selected coordinate"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <span className="coord-chip">{pickedSpot.code}</span>
+                <span
+                  className={`badge-vibe ${
+                    pickedNeighborhood.district === 'sanctuary'
+                      ? 'badge-vibe--sanctuary'
+                      : 'badge-vibe--showcase'
+                  }`}
+                >
+                  {pickedNeighborhood.district}
+                </span>
+              </div>
+
+              <div className="inspector-meta-grid">
+                <div className="meta-box">
+                  <div className="meta-label">View</div>
+                  <div className="meta-value">{pickedNeighborhood.viewLabel}</div>
+                </div>
+                <div className="meta-box">
+                  <div className="meta-label">Price</div>
+                  <div className="meta-value">{pickedNeighborhood.priceLabel}</div>
+                </div>
+                <div className="meta-box">
+                  <div className="meta-label">Distance</div>
+                  <div className="meta-value">{pickedNeighborhood.distanceLabel}</div>
+                </div>
+                <div className="meta-box">
+                  <div className="meta-label">Status</div>
+                  <div className="meta-value" style={{ color: '#8cd4b0' }}>
+                    Unclaimed
+                  </div>
+                </div>
+              </div>
+
+              <div className="inspector-footer">
+                <button
+                  type="button"
+                  className="btn btn-gold"
+                  style={{ flex: 1 }}
+                  onClick={() => handleOpenStudio(null, pickedSpot)}
+                >
+                  <Sparkles size={14} />
+                  <span>Claim This Exact Spot</span>
                 </button>
               </div>
             </aside>
@@ -389,11 +550,28 @@ export default function App() {
           {/* Bottom Neighborhood Navigation Dock */}
           <nav className="neighborhood-dock-wrap" aria-label="Neighborhoods">
             <div className="dock-hint">
-              Drag to orbit • Click any glowing beacon to inspect
+              {isOverview
+                ? 'Drag to orbit • Tap any highlighted planet to warp'
+                : 'Drag to orbit • Tap any empty orbit to claim • Tap glowing beacons to inspect'}
             </div>
             <div className="neighborhood-dock glass-panel hud-interactive">
+              <button
+                type="button"
+                className={`dock-item ${isOverview ? 'dock-item--active' : ''}`}
+                onClick={handleFocusOverview}
+              >
+                <span
+                  className="dock-dot"
+                  style={{
+                    backgroundColor: '#ffcf6e',
+                    boxShadow: isOverview ? '0 0 12px #ffcf6e' : 'none',
+                  }}
+                />
+                <span className="dock-name">Solar System</span>
+                <span className="dock-price">8 Worlds</span>
+              </button>
               {NEIGHBORHOODS.map((n) => {
-                const isActive = activeBody === n.bodyId;
+                const isActive = !isOverview && activeBody === n.bodyId;
                 return (
                   <button
                     key={n.id}
@@ -423,6 +601,7 @@ export default function App() {
         <GiftStudio
           initialPlot={studioSeedPlot}
           initialBodyId={activeBody}
+          initialSpot={studioSeedSpot}
           onClose={handleCloseStudio}
           onPreviewPlot={handleStudioPreviewPlot}
           onSelectBody={handleStudioSelectBody}
@@ -437,7 +616,7 @@ export default function App() {
           isWarping={isWarping}
           onLeaveSpark={handleLeaveSpark}
           onExploreCosmos={handleExitUnwrap}
-          onClaimOwn={() => handleOpenStudio(null)}
+          onClaimOwn={() => handleOpenStudio(null, null)}
           onToast={showToast}
         />
       )}
